@@ -68,6 +68,7 @@ enum {
 	Dlkvpsz	= Dlksz+Dlvsz,		/* full size of dlist kvp */
 	Treesz	= 4+4+4+4		/* ref, ht, flg, gen, pred, succ, base, root */
 		  +8+8+8+8+Ptrsz,
+	Xdirsz	= 8+8+4+1+4+8+8+8+4+4+4, /* flag, qpath, qvers, qtype, mode, atime, mtime, len, uid, gid, muid */
 	Kvmax	= Keymax + Inlmax,	/* Key and value */
 	Kpmax	= Keymax + Ptrsz,	/* Key and pointer */
 	Wstatmax = 4+8+8+8,		/* mode, size, atime, mtime */
@@ -90,6 +91,13 @@ enum {
 
 enum {
 	Eactive	= 1UL<<30,	/* epoch active flag */
+};
+
+enum {
+	Qmainroot,
+	Qadmroot,
+	Qadmuser,
+	Nreamqid,
 };
 
 enum {
@@ -130,8 +138,10 @@ enum {
 };
 
 enum {
-	Qdump	= 1ULL << 63,
-	Qctl	= ~0ULL,
+	Qmagic	= 1ULL << 63,
+	Qdump	= Qmagic,
+	Qctl,
+	Qstatus,
 };
 
 #define Zb (Bptr){-1, -1, -1}
@@ -140,6 +150,7 @@ enum {
 /* internal errors */
 //#define Efs	(abort(), "fs broke")
 extern char Efs[];
+extern char Enoval[];
 extern char Ecorrupt[];
 extern char Efsvers[];
 extern char Eimpl[];
@@ -175,20 +186,29 @@ extern char Elocked[];
 extern char Eauthp[];
 extern char Eauthd[];
 extern char Eauthph[];
-extern char Ephase[];
 extern char Enone[];
 extern char Enoauth[];
+extern char Ephase[];
+extern char Ecdir[];
+extern char Ebadctl[];
+extern char Enoqid[];
+extern char Echeck[];
+extern char Eopen[];
+extern char Eoffset[];
 
+extern char Esnapu[];
+extern char Esnapx[];
+extern char Esnapr[];
+
+extern char Ewstatt[];
 extern char Ewstatb[];
 extern char Ewstatd[];
 extern char Ewstatg[];
 extern char Ewstatl[];
 extern char Ewstatm[];
 extern char Ewstato[];
-extern char Ewstatp[];
 extern char Ewstatq[];
 extern char Ewstatu[];
-extern char Ewstatv[];
 extern char Enempty[];
 
 /*
@@ -276,6 +296,7 @@ enum {
 	GBraw	= 1<<0,
 	GBwrite	= 1<<1,
 	GBnochk	= 1<<2,
+	GBtry	= 1<<3,
 };
 
 enum {
@@ -287,6 +308,7 @@ enum {
 	Owstat,		/* update kvp dirent */
 	Orelink,	/* rechain forwards */
 	Oreprev,	/* rechain backwards */
+	Oincref,	/* adjust refs on snap */
 	Nmsgtype,	/* maximum message type */
 };
 
@@ -307,6 +329,7 @@ enum{
 	Owuid	= 1<<4,	/* [4]uid: set uid */
 	Owgid	= 1<<5,	/* [4]uid: set gid */
 	Owmuid	= 1<<6,	/* [4]uid: set muid */
+	Owqpath = 1<<7, /* [8]qpath: set qid.path */
 };
 
 /*
@@ -341,6 +364,8 @@ enum {
 	DFbp,
 	DFmnt,
 	DFtree,
+	DFclose,
+	DFdlist,
 };
 
 struct Limbo {
@@ -375,6 +400,7 @@ struct Msg {
 };
 
 struct Dlist {
+	Limbo;
 	Dlist	*cnext;	/* cache next entry */
 	Dlist	*cprev;	/* cache prev entry */
 	Dlist	*chain;	/* hash table chain */
@@ -405,7 +431,6 @@ struct Bucket {
 
 struct Amsg {
 	int	op;
-	int	fd;
 	union {
 		/* AOsync, AOhalt: no data */
 		struct {	/* AOsnap */
@@ -447,8 +472,8 @@ struct Tree {
 	int	dirty;
 
 	/* on-disk */
-	int	nref;	/* number snapshots forked/after us */
-	int	nlbl;	/* number of labels referring to us */
+	int	nref;	/* number of forks */
+	int	nlbl;	/* number of labels */
 	int	ht;	/* height of the tree */
 	uint	flag;	/* flag set */
 	Bptr	bp;	/* block pointer of root */
@@ -512,7 +537,19 @@ struct Gefs {
 	int	blksz;
 	int	bufspc;
 	Tree	snap;
-	Dlist	snapdl;
+	/*
+	 * when freeing blocks, there are 3 places that
+	 * the dirty blocks may come from; we can get them
+	 * from freeing blocks when updating the snap tree,
+	 * from freeing dlists, or from dropping dlists.
+	 * 
+	 * we can't reuse the blocks until after the superblock
+	 * points at a new tree that doesn't include them, so
+	 * this is where we stash the blocks until the sync()
+	 * call completes.
+	 */
+	Dlist	snapdl;		/* on disk */
+	Dlist	dropdl;		/* in mem */
 	int	narena;
 	vlong	flag;
 	vlong	nextqid;	/* protected by mutlk */
@@ -547,10 +584,12 @@ struct Gefs {
 
 	QLock	mutlk;
 	Along	nworker;
+
 	Along	epoch;
 	Along	lepoch[32];
 	Aptr	limbo[3]; /* Limbo* */
 	Along	nlimbo;
+	Lock	epochlk;
 
 	Syncq	syncq[32];
 
@@ -697,11 +736,6 @@ struct Conn {
 struct Fid {
 	RWLock;
 	Fid	*next;
-	/*
-	 * if opened with OEXEC, we want to use a snapshot,
-	 * instead of the most recent root, to prevent
-	 * paging in the wrong executable.
-	 */
 	Mount	*mnt;
 	Scan	*scan;	/* in progres scan */
 	Dent	*dent;	/* (pqid, name) ref, modified on rename */
@@ -722,6 +756,8 @@ struct Fid {
 
 	char	permit;
 	char	fromdump;
+
+	void	*aux;
 };
 
 enum {

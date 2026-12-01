@@ -7,7 +7,6 @@
 #include "dat.h"
 #include "fns.h"
 
-static void	respond(Fmsg*, Fcall*);
 static void	rerror(Fmsg*, char*, ...);
 static void	clunkfid(Conn*, Fid*, Amsg**);
 static void	snapmsg(char*, char*);
@@ -84,7 +83,7 @@ sync(int id)
 {
 	Mount *mnt;
 	Arena *a;
-	Dlist dl;
+	Dlist *sdl, ddl;
 	Tree *r;
 	int i;
 
@@ -109,9 +108,11 @@ sync(int id)
 	 *  have hit disk; once they're on disk, we
 	 *  can take a consistent snapshot.
          */
+	sdl = emalloc(sizeof(Dlist), 1);
 	qlock(&fs->mutlk);
 	epochstart(id);
 	if(waserror()){
+		free(sdl);
 		epochend(id);
 		aincl(&fs->rdonly, 1);
 		qunlock(&fs->mutlk);
@@ -120,9 +121,11 @@ sync(int id)
 	tracem("packb");
 
 	for(mnt = agetp(&fs->mounts); mnt != nil; mnt = mnt->next){
-		r = agetp(&mnt->root);
-		r = updatesnap(r, mnt->name, mnt->flag);
-		aswapp(&mnt->root, r);
+		if(mnt->flag & Lmut){
+			r = agetp(&mnt->root);
+			r = updatesnap(r, mnt->name, mnt->flag);
+			aswapp(&mnt->root, r);
+		}
 	}
 
 	/*
@@ -130,11 +133,15 @@ sync(int id)
 	 * dlist; the snap tree will not change from here.
 	 */
 	dlsync();
-	dl = fs->snapdl;
+	*sdl = fs->snapdl;
+	ddl = fs->dropdl;
 	fs->snapdl.hd = Zb;
 	fs->snapdl.tl = Zb;
 	fs->snapdl.ins = nil;
-	traceb("syncdl.dl", dl.hd);
+	fs->dropdl.hd = Zb;
+	fs->dropdl.tl = Zb;
+	fs->dropdl.ins = nil;
+	traceb("syncdl.dl", sdl->hd);
 	traceb("syncdl.rb", fs->snap.bp);
 	for(i = 0; i < fs->narena; i++){
 		a = &fs->arenas[i];
@@ -175,6 +182,7 @@ sync(int id)
 	for(i = 0; i < fs->narena; i++)
 		enqueue(fs->arenas[i].h0);
 	wrbarrier();
+	wrwait();
 
 	/*
 	 * pass 2: sync superblock; we have a consistent
@@ -187,6 +195,7 @@ sync(int id)
 	enqueue(fs->sb0);
 	enqueue(fs->sb1);
 	wrbarrier();
+	wrwait();
 
 	/*
 	 * pass 3: sync block footers; if we crash here,
@@ -198,73 +207,73 @@ sync(int id)
 		enqueue(fs->arenas[i].h1);
 
 	/*
+	 * Wait for commit: all of the previous changes
+	 * must hit disk before we start cleaing up the
+	 * state.
+	 */
+	wrwait();
+
+	/*
 	 * Pass 4: clean up the old snap tree's deadlist.
 	 * we need to wait for all the new data to hit disk
 	 * before we can free anything, otherwise it gets
 	 * clobbered.
 	 */
 	tracem("snapdl");
-	wrwait();
-	epochwait();
-	freedl(&dl, 1);
+	freedl(&ddl, 0);
+	limbo(DFdlist, sdl);
 	qunlock(&fs->synclk);
 	tracem("synced");
 	poperror();
 }
 
-static void
-snapfs(Amsg *a, Tree **tp)
+/*
+ * Adds or removes a labelled snapshot; if the tree
+ * needs to be cleaned up outside of the epoch, it
+ * is returned, otherwise snapfs returns nil.
+ */
+static Tree*
+snapfs(Amsg *a)
 {
 	Tree *t, *s, *r;
 	Mount *mnt;
 
 	t = nil;
 	r = nil;
-	*tp = nil;
 	for(mnt = agetp(&fs->mounts); mnt != nil; mnt = mnt->next){
-		if(strcmp(a->old, mnt->name) == 0){
-			t = agetp(&mnt->root);
+		if(strcmp(a->old, mnt->name) != 0)
+			continue;
+		t = agetp(&mnt->root);
+		if(mnt->flag & Lmut){
 			t = updatesnap(t, mnt->name, mnt->flag);
-			aincl(&t->memref, 1);
 			aswapp(&mnt->root, t);
-			break;
 		}
+		aincl(&t->memref, 1);
+		break;
 	}
-	if(t == nil && (t = opensnap(a->old, nil)) == nil){
-		if(a->fd != -1)
-			fprint(a->fd, "snap: open '%s': does not exist\n", a->old);
-		return;
+	if(t == nil && (t = opensnap(a->old, nil)) == nil)
+		error(Eexist);
+	if(waserror()){
+		closesnap(t);
+		nexterror();
 	}
 	if(a->delete){
-		if(mnt != nil) {
-			if(a->fd != -1)
-				fprint(a->fd, "snap: snap is mounted: '%s'\n", a->old);
-			return;
-		}
-		if(t->nlbl == 1 && t->nref <= 1 && t->succ == -1){
-			aincl(&t->memref, 1);
+		if(mnt != nil)
+			error(Esnapu);
+		if(delsnap(t, t->succ, a->old))
 			r = t;
-		}
-		delsnap(t, t->succ, a->old);
+		else
+			closesnap(t);
 	}else{
 		if((s = opensnap(a->new, nil)) != nil){
-			if(a->fd != -1)
-				fprint(a->fd, "snap: already exists '%s'\n", a->new);
 			closesnap(s);
-			return;
+			error(Esnapx);
 		}
 		tagsnap(t, a->new, a->flag);
+		closesnap(t);
 	}
-	closesnap(t);
-	*tp = r;
-	if(a->fd != -1){
-		if(a->delete)
-			fprint(a->fd, "deleted: %s\n", a->old);
-		else if(a->flag & Lmut)
-			fprint(a->fd, "forked: %s from %s\n", a->new, a->old);
-		else
-			fprint(a->fd, "labeled: %s from %s\n", a->new, a->old);
-	}
+	poperror();
+	return r;
 }
 
 static void
@@ -336,32 +345,20 @@ chrecv(Chan *c)
 	return a;
 }
 
-int
-chsendnb(Chan *c, void *m, int block)
+void
+chsend(Chan *c, void *m)
 {
 	long v;
-	int r;
 
 	v = agetl(&c->avail);
-	if(v == 0 || !acasl(&c->avail, v, v-1)){
-		while((r = semacquire(&c->avail.v, block)) == -1)
-			continue;
-		if(r == 0)
-			return 0;
-	}
+	if(v == 0 || !acasl(&c->avail, v, v-1))
+		semacquire(&c->avail.v, 1);
 	lock(&c->wl);
 	*c->wp = m;
 	if(++c->wp >= &c->args[c->size])
 		c->wp = c->args;
 	unlock(&c->wl);
 	semrelease(&c->count.v, 1);
-	return 1;
-}
-
-void
-chsend(Chan *c, void *m)
-{
-	chsendnb(c, m, 1);
 }
 
 static void
@@ -382,7 +379,7 @@ fshangup(Conn *c, char *fmt, ...)
 		hangup(c->cfd);
 }
 
-static void
+void
 respond(Fmsg *m, Fcall *r)
 {
 	Conn *c;
@@ -433,7 +430,7 @@ upsert(Mount *mnt, Msg *m, int nm)
 {
 	Tree *r;
 
-	if(!(mnt->flag & Lmut))
+	if(!(mnt->flag & Lmut) || agetl(&fs->rdonly))
 		error(Erdonly);
 	r = agetp(&mnt->root);
 	if(r->nlbl != 1 || r->nref != 0) {
@@ -605,35 +602,37 @@ void
 loadhist(Mount *mnt, Cron *c)
 {
 	static Tzone *tz;
-	char pfx[128], buf[128], *p;
+	char pfx[128], buf[128];
 	int i, ns;
 	Scan s;
 	Tm tm;
 
 	i = 0;
-	p = nil;
 	pfx[0] = Klabel;
+	buf[0] = 0;
 	ns = snprint(pfx+1, sizeof(pfx)-1, "%s@%s.", mnt->name, c->tag);
 	btnewscan(&s, pfx, ns+1);
 	btenter(&fs->snap, &s);
 	while(1){
 		if(!btnext(&s, &s.kv))
 			break;
-		p = buf;
-		if(c->cnt != 0){
-			if(c->lbl[i][0] != 0)
-				snapmsg(c->lbl[i], nil);
-			p = c->lbl[i];
-			i = (i+1) % c->cnt;
+		if(s.kv.nk-1 >= sizeof(c->lbl[0])-1)
+			continue;
+		memcpy(buf, s.kv.k+1, s.kv.nk-1);
+		buf[s.kv.nk-1] = 0;
+		if(c->cnt == 0){
+			snapmsg(buf, nil);
+			continue;
 		}
-		assert(s.kv.nk-1 < sizeof(c->lbl[0])-1);
-		memcpy(p, s.kv.k+1, s.kv.nk-1);
-		p[s.kv.nk-1] = 0;
+		if(c->lbl[i][0] != 0 && c->cnt > 0)
+			snapmsg(c->lbl[i], nil);
+		memcpy(c->lbl[i], buf, sizeof(buf));
+		i = (c->cnt > 0) ? (i+1) % c->cnt : 0;
 	}
 	btexit(&s);
 	if(tz == nil)
 		tz = tzload("UTC");
-	if(p != nil && tmparse(&tm, Tmfmt, p+ns, tz, nil) != nil)
+	if(buf[0] != 0 && tmparse(&tm, Tmfmt, buf+ns, tz, nil) != nil)
 		c->last = tmnorm(&tm);
 	c->i = i;
 }
@@ -645,10 +644,8 @@ loadhist(Mount *mnt, Cron *c)
 static void
 loadautos(Mount *mnt)
 {
-	static char *tagname[] = {"minute", "hour", "day"};
-	static int scale[] = {60, 3600, 24*3600};
-	char *p, pfx[32], rbuf[Kvmax+1];
-	int i, n, div, cnt, op;
+	char *s, *p, pfx[32], rbuf[Kvmax+1];
+	int i, n, c, div, cnt, op;
 	Kvp kv, r;
 
 	pfx[0] = Kconf;
@@ -657,12 +654,20 @@ loadautos(Mount *mnt)
 	kv.nk = n+1;
 	if(btlookup(agetp(&mnt->root), &kv, &r, rbuf, sizeof(rbuf)-1)
 	|| btlookup(&fs->snap, &kv, &r, rbuf, sizeof(rbuf)-1)){
-		p = r.v;
-		p[r.nv] = 0;
+		s = r.v;
+		s[r.nv] = 0;
 	}else
-		p = "60@m 24@h @d";
+		s = "60@m 24@h @d";
+
+	Cron crons[nelem(mnt->cron)] = {
+		{.cnt=0, .div=60, .tag="minute"},
+		{.cnt=0, .div=3600, .tag="hour"},
+		{.cnt=0, .div=24*3600, .tag="day"},
+	};
+	p = s;
+	memcpy(mnt->cron, crons, sizeof crons);
 	while(*p){
-		cnt = 0;
+		cnt = -1;
 		div = 1;
 		op = -1;
 
@@ -677,32 +682,46 @@ loadautos(Mount *mnt)
 			op = *p++;
 		while(*p == ' ' || *p == '\t')
 			p++;
-		if(cnt < 0 || div <= 0){
+		if(div <= 0){
 Bad:			memset(mnt->cron, 0, sizeof(mnt->cron));
-			fprint(2, "invalid time spec\n");
+			fprint(2, "ignoring invalid snap schedule %q\n", s);
 			return;
 		}
 
-		switch(op){
-		case 'm':	i = 0;	break;
-		case 'h':	i = 1;	break;
-		case 'd':	i = 2;	break;
-		default:	abort();
-		}
+		for(i = 0; i < nelem(crons); i++)
+			if(crons[i].tag[0] == op)
+				break;
+		if(i == nelem(crons))
+			goto Bad;
 
-		mnt->cron[i].tag = tagname[i];
-		mnt->cron[i].div = scale[i]*div;
+		c = (cnt <= 0) ? 1 : cnt;
 		mnt->cron[i].cnt = cnt;
-		mnt->cron[i].lbl = emalloc(cnt*sizeof(char[128]), 1);
+		mnt->cron[i].div = div*crons[i].div;
+		mnt->cron[i].lbl = emalloc(c*128, 1);
 	}
 	for(i = 0; i < nelem(mnt->cron); i++)
 		loadhist(mnt, &mnt->cron[i]);
 }
 
+/* caller must hold mountlk */
+static Mount*
+mountlookup(char *name)
+{
+	Mount *mnt;
+
+	for(mnt = agetp(&fs->mounts); mnt != nil; mnt = mnt->next){
+		if(strcmp(name, mnt->name) == 0){
+			aincl(&mnt->ref, 1);
+			return mnt;
+		}
+	}
+	return nil;
+}
+
 Mount*
 getmount(char *name)
 {
-	Mount *mnt, *hd;
+	Mount *mnt, *p;
 	Tree *t;
 	int flg;
 
@@ -712,32 +731,42 @@ getmount(char *name)
 	}
 
 	qlock(&fs->mountlk);
-	hd = agetp(&fs->mounts);
-	for(mnt = hd; mnt != nil; mnt = mnt->next){
-		if(strcmp(name, mnt->name) == 0){
-			aincl(&mnt->ref, 1);
-			qunlock(&fs->mountlk);
-			return mnt;
-		}
-	}
+	mnt = mountlookup(name);
+	qunlock(&fs->mountlk);
+	if(mnt != nil)
+		return mnt;
+
+	/*
+	 * tricky -- we can't hold the mountlk
+	 * across opensnap, since we may end up
+	 * blocking on new blocks while in an
+	 * epoch, so we need to load the snap,
+	 * and see if we lost the race.
+	 */
+	if((t = opensnap(name, &flg)) == nil)
+		error(Enosnap);
 	if(waserror()){
-		qunlock(&fs->mountlk);
-		free(mnt);
+		closesnap(t);
 		nexterror();
 	}
 	mnt = emalloc(sizeof(*mnt), 1);
 	aswapl(&mnt->ref, 1);
 	snprint(mnt->name, sizeof(mnt->name), "%s", name);
-	if((t = opensnap(name, &flg)) == nil)
-		error(Enosnap);
 	mnt->flag = flg;
 	aswapp(&mnt->root, t);
-	mnt->next = hd;
 	loadautos(mnt);
+	poperror();
 
+	qlock(&fs->mountlk);
+	if((p = mountlookup(name)) != nil){
+		qunlock(&fs->mountlk);
+		closesnap(t);
+		free(mnt);
+		return p;
+	}
+	mnt->next = agetp(&fs->mounts);
 	aswapp(&fs->mounts, mnt);
 	qunlock(&fs->mountlk);
-	poperror();
 	return mnt;
 }
 
@@ -899,16 +928,14 @@ clunkfid(Conn *c, Fid *fid, Amsg **ao)
 		f->scan = nil;
 	}
 
-	if((*ao = f->rclose) != nil){
+	wlock(f->dent);
+	if((*ao = f->rclose) != nil && !f->dent->gone){
+		f->dent->gone = 1;
 		f->rclose = nil;
 
 		qlock(&f->dent->trunclk);
 		f->dent->trunc = 1;
 		qunlock(&f->dent->trunclk);
-
-		wlock(f->dent);
-		f->dent->gone = 1;
-		wunlock(f->dent);
 
 		aincl(&f->dent->ref, 1);
 		aincl(&f->mnt->ref, 1);
@@ -919,6 +946,7 @@ clunkfid(Conn *c, Fid *fid, Amsg **ao)
 		(*ao)->end = f->dent->length;
 		(*ao)->dent = f->dent;
 	}
+	wunlock(f->dent);
 }
 
 static void
@@ -1069,17 +1097,18 @@ authread(Fid *f, Fcall *r, void *data, vlong count)
 }
 
 static void
-authwrite(Fid *f, Fcall *r, void *data, vlong count)
+authwrite(Fid *f, Fmsg *m)
 {
 	AuthRpc *rpc;
+	Fcall r;
 
 	if((f->dir->qid.type & QTAUTH) == 0 || (rpc = f->dir->auth) == nil)
 		error(Etype);
-	if(auth_rpc(rpc, "write", data, count) != ARok)
+	if(auth_rpc(rpc, "write", m->data, m->count) != ARok)
 		error(Ebotch);
-	r->type = Rwrite;
-	r->count = count;
-
+	r.type = Rwrite;
+	r.count = m->count;
+	respond(m, &r);
 }
 
 /* fsauth: must not raise error() */
@@ -1108,6 +1137,8 @@ fsauth(Fmsg *m)
 		free(de);
 		return;
 	}
+	if(fs->nextqid >= Qdump)
+		error(Enoqid);
 	aswapl(&de->ref, 0);
 	de->qid.type = QTAUTH;
 	qlock(&fs->mutlk);
@@ -1138,6 +1169,7 @@ fsauth(Fmsg *m)
 		rerror(m, Efid);
 		return;
 	}
+	nf->mode = 0777;
 	putfid(nf);
 	r.type = Rauth;
 	r.aqid = de->qid;
@@ -1211,7 +1243,7 @@ fsaccess(Fid *f, ulong fmode, int fuid, int fgid, int m)
 	/* uid none gets only other permissions */
 	if(f->permit)
 		return 0;
-	if(f->uid != noneid) {
+	if(f->uid != noneid){
 		if(f->uid == fuid)
 			if((m & (fmode>>6)) == m)
 				return 0;
@@ -1219,7 +1251,7 @@ fsaccess(Fid *f, ulong fmode, int fuid, int fgid, int m)
 			if((m & (fmode>>3)) == m)
 				return 0;
 	}
-	if((m & fmode) == m) {
+	if((m & fmode) == m){
 		if((fmode & DMDIR) && (m == DMEXEC))
 			return 0;
 		if(!ingroup(f->uid, nogroupid))
@@ -1285,7 +1317,7 @@ fsattach(Fmsg *m)
 		poperror();
 		if(af->uid != uid)
 			error(Ebadu);
-		m->conn->authok = 1;	/* none attach allowed now */
+		m->conn->authok = 1;
 	}else if(!fs->noauth){
 		if(uid != noneid || !m->conn->authok)
 			error(Ebadu);
@@ -1380,7 +1412,7 @@ fswalk(Fmsg *m)
 	vlong up, upup, prev;
 	Dent *dent, *dir;
 	Fid *o, *f;
-	Mount *mnt;
+	Mount *mnt, *wmnt;
 	Amsg *ao;
 	Tree *t;
 	Fcall r;
@@ -1392,7 +1424,9 @@ fswalk(Fmsg *m)
 	if((o = getfid(m->conn, m->fid)) == nil)
 		error(Enofid);
 	rlock(o);
+	wmnt = nil;
 	if(waserror()){
+		clunkmount(wmnt);
 		runlock(o);
 		putfid(o);
 		nexterror();
@@ -1427,9 +1461,11 @@ fswalk(Fmsg *m)
 			}
 			findparent(t, up, &prev, &name, kbuf, sizeof(kbuf));
 		}else if(d.qid.path == Qdump){
-			mnt = getmount(name);	/* mnt leaked on error() */
+			mnt = getmount(name);
+			clunkmount(wmnt);
 			name = "";
 			prev = -1ULL;
+			wmnt = mnt;
 			t = agetp(&mnt->root);
 		}
 		up = prev;
@@ -1457,6 +1493,7 @@ fswalk(Fmsg *m)
 	}
 	poperror();
 	if(waserror()){
+		clunkmount(wmnt);
 		putfid(f);
 		nexterror();
 	}
@@ -1504,6 +1541,7 @@ fswalk(Fmsg *m)
 		wunlock(f);
 		poperror();
 	}
+	clunkmount(wmnt);
 	putfid(f);
 	poperror();
 	respond(m, &r);
@@ -1525,6 +1563,8 @@ fsstat(Fmsg *m)
 		putfid(f);
 		nexterror();
 	}
+	if(f->dent->gone)
+		error(Ephase);
 	n = dir2statbuf(f->dent, buf, sizeof(buf));
 	if(n == -1)
 		error(Efs);
@@ -1572,8 +1612,10 @@ fswstat(Fmsg *m, int id, Amsg **ao)
 	}
 	if(de->gone)
 		error(Ephase);
-	if((de->qid.type & QTAUTH) || (de->qid.path & Qdump))
+	if((de->qid.type & QTAUTH) || (de->qid.path & Qmagic))
 		error(Emode);
+	if(!f->permit && (de->qid.path & Qmagic))
+		error(Eperm);
 	if(convM2D(m->stat, m->nstat, &d, strs) <= BIT16SZ)
 		error(Edir);
 
@@ -1584,14 +1626,8 @@ fswstat(Fmsg *m, int id, Amsg **ao)
 	nulldir = 1;
 	op = 0;
 
-	/* check validity of updated fields and construct Owstat message */
-	if(d.qid.path != ~0 || d.qid.vers != ~0){
-		nulldir = 0;
-		if(d.qid.path != de->qid.path)
-			error(Ewstatp);
-		if(d.qid.vers != de->qid.vers)
-			error(Ewstatv);
-	}
+	if(d.qid.path != ~0 || d.qid.vers != ~0 || d.qid.type != 0xff || d.type != 0xffff || d.dev != ~0)
+		error(Ewstatq);
 	if(*d.name != '\0'){
 		nulldir = 0;
 		if(strlen(d.name) > Maxname)
@@ -1607,7 +1643,7 @@ fswstat(Fmsg *m, int id, Amsg **ao)
 	}
 	if(d.length != ~0){
 		nulldir = 0;
-		if(d.length < 0)
+		if(d.length < 0 || (de->mode & DMDIR) != 0)
 			error(Ewstatl);
 		if(d.length != de->length){
 			if(d.length < de->length){
@@ -1695,6 +1731,8 @@ fswstat(Fmsg *m, int id, Amsg **ao)
 			p += 4;
 		}
 	}
+	if(*d.muid != '\0')
+		error(Eperm);
 	if(nulldir && rename == 0){
 		*ao = emalloc(sizeof(Amsg), 1);
 		(*ao)->op = AOsync;
@@ -1833,16 +1871,26 @@ fscreate(Fmsg *m)
 	if(walk1(agetp(&f->mnt->root), f->qpath, m->name, &old, &oldlen) == 0)
 		error(Eexist);
 	rlock(de);
-	if(fsaccess(f, de->mode, de->uid, de->gid, DMWRITE) == -1){
+	if(waserror()){
 		runlock(de);
-		error(Eperm);
+		nexterror();
 	}
+	if(fs->nextqid >= Qdump)
+		error(Enoqid);
+	if(de->gone)
+		error(Ephase);
+	if((de->mode & DMDIR) == 0)
+		error(Ecdir);
+	if(fsaccess(f, de->mode, de->uid, de->gid, DMWRITE) == -1)
+		error(Eperm);
 	duid = de->uid;
 	dgid = de->gid;
 	dmode = de->mode;
+	poperror();
 	runlock(de);
 
 	nm = 0;
+	d.flag = 0;
 	d.qid.type = 0;
 	if(m->perm & DMDIR)
 		d.qid.type |= QTDIR;
@@ -1873,8 +1921,7 @@ fscreate(Fmsg *m)
 
 	if(m->perm & DMDIR){
 		mb[nm].op = Oinsert;
-		if((p = packsuper(upkbuf, sizeof(upkbuf), d.qid.path)) == nil)
-			sysfatal("ream: pack super");
+		p = packsuper(upkbuf, sizeof(upkbuf), d.qid.path);
 		mb[nm].k = upkbuf;
 		mb[nm].nk = p - upkbuf;
 		p = packdkey(upvbuf, sizeof(upvbuf), f->qpath, d.name);
@@ -1957,6 +2004,8 @@ fsremove(Fmsg *m, int id, Amsg **ao)
 	nm = 0;
 	wlock(f);
 	clunkfid(m->conn, f, ao);
+	if(agetl(&fs->rdonly))
+		error(Erdonly);
 	truncwait(f->dent, id);
 	wlock(f->dent);
 	if(waserror()){
@@ -1967,10 +2016,10 @@ fsremove(Fmsg *m, int id, Amsg **ao)
 		*ao = nil;
 		nexterror();
 	}
+	if(!f->permit && f->dent->qid.path & Qmagic)
+		error(Eperm);
 	if(f->dent->gone)
 		error(Ephase);
-	if((f->dent->qid.type & QTEXCL) && agetl(&f->dent->ref) != 1)
-		error(Elocked);
 	/*
 	 * we need a double check that the file is in the tree
 	 * here, because the walk to the fid is done in a reader
@@ -2031,11 +2080,9 @@ fsopen(Fmsg *m, int id, Amsg **ao)
 {
 	char *p, *e, buf[Kvmax];
 	int mbits;
-	Tree *t;
+	Qid qid;
 	Fcall r;
-	Xdir d;
 	Fid *f;
-	Kvp kv;
 	Msg mb;
 
 	mbits = mode2bits(m->mode);
@@ -2047,14 +2094,6 @@ fsopen(Fmsg *m, int id, Amsg **ao)
 	}
 	if(m->mode & OTRUNC)
 		truncwait(f->dent, id);
-	t = agetp(&f->mnt->root);
-	if((f->qpath & Qdump) != 0){
-		filldumpdir(&d);
-	}else{
-		if(!btlookup(t, f->dent, &kv, buf, sizeof(buf)))
-			error(Esrch);
-		kv2dir(&kv, &d);
-	}
 	wlock(f->dent);
 	if(waserror()){
 		wunlock(f->dent);
@@ -2064,12 +2103,17 @@ fsopen(Fmsg *m, int id, Amsg **ao)
 		error(Ephase);
 	if((f->dent->qid.type & QTEXCL) && agetl(&f->dent->ref) != 1)
 		error(Elocked);
-	if(m->mode & ORCLOSE)
+	if((f->dent->qid.type & QTDIR) && (mbits & 0222) != 0)
+		error(Eperm);
+	if(m->mode & ORCLOSE){
+		if(fsaccess(f, f->dmode, f->duid, f->dgid, DMWRITE) == -1)
+			error(Eperm);
 		if((e = candelete(f)) != nil)
 			error(e);
-	if(fsaccess(f, d.mode, d.uid, d.gid, mbits) == -1)
+	}
+	if(fsaccess(f, f->dent->mode, f->dent->uid, f->dent->gid, mbits) == -1)
 		error(Eperm);
-	f->dent->length = d.length;
+	qid = f->dent->qid;
 	wunlock(f->dent);
 	poperror();
 
@@ -2127,12 +2171,12 @@ fsopen(Fmsg *m, int id, Amsg **ao)
 		wunlock(f->dent);
 		poperror();
 	}
-	f->mode = mode2bits(m->mode);
+	f->mode = mbits;
 	if(m->mode & ORCLOSE)
 		poperror();	/* free(f->rclose) */
 
 	r.type = Ropen;
-	r.qid = d.qid;
+	r.qid = qid;
 	r.iounit = f->iounit;
 
 	wunlock(f);
@@ -2146,7 +2190,7 @@ fsopen(Fmsg *m, int id, Amsg **ao)
 static void
 readsnap(Fmsg *m, Fid *f, Fcall *r)
 {
-	char pfx[1], *p;
+	char pfx[1], name[Maxname+1], *p;
 	int n, ns;
 	Scan *s;
 	Xdir d;
@@ -2175,6 +2219,7 @@ readsnap(Fmsg *m, Fid *f, Fcall *r)
 	p = r->data;
 	n = m->count;
 	filldumpdir(&d);
+	d.name = name;
 	if(s->overflow){
 		memcpy(d.name, s->kv.k+1, s->kv.nk-1);
 		d.name[s->kv.nk-1] = 0;
@@ -2329,6 +2374,12 @@ fsread(Fmsg *m)
 
 	if((f = getfid(m->conn, m->fid)) == nil)
 		error(Enofid);
+	if(f->dent->gone)
+		error(Ephase);
+	if(f->mode == -1)
+		error(Eopen);
+	if(m->offset < 0)
+		error(Eoffset);
 	r.type = Rread;
 	r.count = 0;
 	r.data = nil;
@@ -2344,6 +2395,8 @@ fsread(Fmsg *m)
 		readsnap(m, f, &r);
 	else if(f->dent->qid.type & QTDIR)
 		readdir(m, f, &r);
+	else if(f->dent->qid.path == Qstatus)
+		readstatus(m, f, &r);
 	else
 		readfile(m, f, &r);
 	putfid(f);
@@ -2367,17 +2420,33 @@ fswrite(Fmsg *m, int id)
 
 	if((f = getfid(m->conn, m->fid)) == nil)
 		error(Enofid);
-	if(f->dent->qid.type & QTAUTH){
+	if(f->mode == -1)
+		error(Eopen);
+	if(m->offset < 0)
+		error(Eoffset);
+	if((f->dent->qid.type & QTAUTH)
+	|| (f->dent->qid.path & Qmagic)){
+		/*
+		 * Magic FDs handle their own responses,
+		 * since in some cases they end up wanting
+		 * to queue a message after a sweeper op
+		 */
 		if(waserror()){
 			putfid(f);
 			nexterror();
 		}
-		authwrite(f, &r, m->data, m->count);
+		if(f->dent->qid.type & QTAUTH)
+			authwrite(f, m);
+		else if(f->dent->qid.path == Qctl)
+			writectl(m, f);
+		else
+			error(Eperm);
 		putfid(f);
 		poperror();
-		respond(m, &r);
 		return;
-	}	
+	}
+	if(agetl(&fs->rdonly))
+		error(Erdonly);
 	wlock(f);
 	truncwait(f->dent, id);
 	wlock(f->dent);
@@ -2396,6 +2465,8 @@ fswrite(Fmsg *m, int id)
 	p = m->data;
 	o = m->offset;
 	c = m->count;
+	if(o < 0 || o >= (1ULL<<63) - c)
+		error(Ewstatl);
 	if(f->dent->mode & DMAPPEND)
 		o = f->dent->length;
 	t = agetp(&f->mnt->root);
@@ -2619,41 +2690,67 @@ runfs(int, void *pc)
 }
 
 void
+migrateusers(int id, Mount *mnt)
+{
+	char buf[2][Kvmax];
+	Msg m[2];
+	Tree *r;
+	Xdir d;
+	vlong n;
+	Qid q;
+	int nm;
+
+	nm = 0;
+	r = agetp(&mnt->root);
+	if(walk1(r, Qadmroot, "ctl", &q, &n) == -1){
+		m[nm].op = Oinsert;
+		fillxdir(&d, Qctl, "ctl", QTFILE, 0664, 0);
+		dir2kv(Qadmroot, &d, &m[0], buf[0], sizeof(buf[nm]));
+		nm++;
+	}
+	if(walk1(r, Qadmroot, "status", &q, &n) == -1){
+		m[nm].op = Oinsert;
+		fillxdir(&d, Qstatus, "status", QTFILE, 0664, 0);
+		dir2kv(Qadmroot, &d, &m[nm], buf[nm], sizeof(buf[nm]));
+		nm++;
+	}
+	if(nm == 0)
+		return;
+	qlock(&fs->mutlk);
+	upsert(mnt, m, nm);
+	qunlock(&fs->mutlk);
+	sync(id);
+}
+
+void
 runmutate(int id, void *)
 {
+	Mount *mnt;
 	Fmsg *m;
 	Amsg *a;
-	Fid *f;
+
+	if(!agetl(&fs->rdonly)){
+		mnt = getmount("adm");
+		migrateusers(id, mnt);
+		clunkmount(mnt);
+	}
 
 	while(1){
 		a = nil;
 		m = chrecv(fs->wrchan);
-		if(agetl(&fs->rdonly)){
-			/*
-			 * special case: even if Tremove fails, we need
-			 * to clunk the fid.
-			 */
-			if(m->type == Tremove){
-				if((f = getfid(m->conn, m->fid)) == nil){
-					rerror(m, Enofid);
-					continue;
-				}
-				wlock(f);
-				clunkfid(m->conn, f, &a);
-				wunlock(f);
-				putfid(f);
-				freeamsg(a);
-			}
-			rerror(m, Erdonly);
-			continue;
- 		}
-
 		qlock(&fs->mutlk);
 		epochstart(id);
 		fs->snap.dirty = 1;
 		if(waserror())
 			rerror(m, "%s", errmsg());
 		else {
+			/*
+			 * even if we're readonly, we want to allow
+			 * mutation operations through, since we need
+			 * things like writes to go through to ctl
+			 * files, auth fids, etc. the check in upsert()
+			 * should prevent actual on-disk mutation.
+			 */
 			switch(m->type){
 			case Tcreate:	fscreate(m);		break;
 			case Twrite:	fswrite(m, id);		break;
@@ -2735,31 +2832,41 @@ freetree(Bptr rb, vlong pred)
  * need to hold the mutlk, other than when we free or kill
  * blocks via epochclean.
  */
-static void
+static Tree*
 sweeptree(Tree *t)
 {
 	char pfx[1];
+	vlong gen;
 	Scan s;
 	Bptr bp;
+
 	pfx[0] = Kdat;
 	btnewscan(&s, pfx, 1);
+	gen = (t->pred != -1) ? t->pred : t->base;
 	btenter(t, &s);
 	while(1){
 		if(!btnext(&s, &s.kv))
 			break;
 		bp = unpackbp(s.kv.v, s.kv.nv);
-		if(bp.gen > t->pred)
+		if(bp.gen > gen)
 			freebp(nil, bp);
 		qlock(&fs->mutlk);
 		qunlock(&fs->mutlk);
 		epochclean();
 	}
 	btexit(&s);
-	freetree(t->bp, t->pred);
+	freetree(t->bp, gen);
+
+	if(gen != -1 && (t = opentree(gen)) != nil){
+		if(t->nlbl == 0 && t->nref == 0)
+			return t;
+		closesnap(t);
+	}
+	return nil;
 }
 
 void
-setconf(int fd, int op, char *snap, char *key, char *val)
+setconf(int id, int op, char *snap, char *key, char *val)
 {
 	char kbuf[128], xbuf[Kvmax];
 	Mount *mnt;
@@ -2770,12 +2877,14 @@ setconf(int fd, int op, char *snap, char *key, char *val)
 	mnt = nil;
 	t = &fs->snap;
 	if(waserror()){
-		fprint(fd, "error setting config: %s\n", errmsg());
+		fprint(2, "error setting config: %s\n", errmsg());
 		return;
 	}
 	if(snap[0] != 0){
 		mnt = getmount(snap);
 		t = agetp(&mnt->root);
+		if((mnt->flag & Lmut) == 0)
+			error(Eperm);
 	}
 	kbuf[0] = Kconf;
 	strecpy(kbuf+1, kbuf+sizeof(kbuf), key);
@@ -2786,15 +2895,15 @@ setconf(int fd, int op, char *snap, char *key, char *val)
 	m.nv = strlen(val);
 	qlock(&fs->mutlk);
 	if(!waserror()){
-		if(op == Oinsert || btlookup(t, &m, &x, xbuf, sizeof(xbuf))){
-			fprint(fd, "set %s → %s\n", key, val[0]?val:"delete");
+		if(op == Oinsert || btlookup(t, &m, &x, xbuf, sizeof(xbuf)))
 			btupsert(t, &m, 1);
-		}else
-			fprint(fd, "set %s: no such key\n", key);
+		else
+			fprint(2, "%s: no key %s\n", (op == Oinsert) ? "set" : "clr", key);
 		poperror();
 	}else
-		fprint(fd, "error setting config: %s\n", errmsg());
+		fprint(2, "error setting config: %s\n", errmsg());
 	qunlock(&fs->mutlk);
+	sync(id);
 	if(mnt != nil)
 		clunkmount(mnt);
 	poperror();
@@ -2806,10 +2915,10 @@ runsweep(int id, void*)
 	char buf[Kvmax];
 	Msg mb[Kvmax/Offksz];
 	Bptr bp, nb, *oldhd;
+	Tree *t, *n;
 	Fcall r;
-	int i, nm;
+	int i, nm, ok;
 	vlong off;
-	Tree *t;
 	Arena *a;
 	Amsg *am;
 	Blk *b;
@@ -2818,27 +2927,32 @@ runsweep(int id, void*)
 		sysfatal("malloc log heads");
 	while(1){
 		am = chrecv(fs->admchan);
+		if(waserror()){
+			if(am->m != nil)
+				rerror(am->m, errmsg());
+			continue;
+		}
 		switch(am->op){
 		case AOsetcfg:
-			setconf(am->fd, Oinsert, am->snap, am->key, am->val);
+			setconf(id, Oinsert, am->snap, am->key, am->val);
 			break;
 		case AOclrcfg:
-			setconf(am->fd, Odelete, am->snap, am->key, "");
+			setconf(id, Odelete, am->snap, am->key, "");
 			break;
 		case AOhalt:
 			if(!agetl(&fs->rdonly)){
 				aincl(&fs->rdonly, 1);
 				/* cycle through all epochs to clear them.  */
-				for(i = 0; i < 4; i++){
-					epochwait();
-					epochclean();
-				}
+				for(i = 0; i < 3; i++)
+					while(!epochclean())
+						sleep(1);
 				if(waserror()){
 					fprint(2, "halt failed: %s\n", errmsg());
 					break;
 				}
 				sync(id);
 			}
+			fprint(2, "gefs: ending\n");
 			postnote(PNGROUP, getpid(), "halted");
 			exits(nil);
 			break;
@@ -2846,10 +2960,8 @@ runsweep(int id, void*)
 			tracem("syncreq");
 			if(waserror()){
 				fprint(2, "sync error: %s\n", errmsg());
-				if(am->m != nil)
-					rerror(am->m, Eio);
 				aincl(&fs->rdonly, 1);
-				break;
+				nexterror();
 			}
 			if(!fs->snap.dirty || agetl(&fs->rdonly))
 				goto Syncout;
@@ -2901,11 +3013,6 @@ runsweep(int id, void*)
 				}
 			}
 Syncout:
-			if(am->m != nil){
-				assert(am->m->type == Twstat);
-				r.type = Rwstat;
-				respond(am->m, &r);
-			}
 			poperror();
 			break;
 
@@ -2915,12 +3022,6 @@ Syncout:
 				fprint(2, "snap on read only fs");
 				goto Next;
 			}
-			if(waserror()){
-				fprint(2, "taking snap: %s\n", errmsg());
-				aincl(&fs->rdonly, 1);
-				break;
-			}
-
 			qlock(&fs->mutlk);
 			epochstart(id);
 			if(waserror()){
@@ -2928,19 +3029,31 @@ Syncout:
 				qunlock(&fs->mutlk);
 				nexterror();
 			}
-			snapfs(am, &t);
+			t = snapfs(am);
 			epochend(id);
 			qunlock(&fs->mutlk);
 			poperror();
 
-			sync(id);	/* t leaked on error() */
-
-			if(t != nil){
-				epochwait();
-				sweeptree(t);	/* t leaked on error() */
+			while(t != nil){
+				sync(id);	/* t leaked on error() */
+				n = sweeptree(t);
 				closesnap(t);
+				if(n == nil)
+					break;
+				t = n;
+				ok = 0;
+				if(n->nref == 0 && n->nlbl == 0){
+					qlock(&fs->mutlk);
+					epochstart(id);
+					ok = delsnap(n, n->succ, nil);
+					epochend(id);
+					qunlock(&fs->mutlk);
+				}
+				if(!ok){
+					closesnap(n);
+					break;
+				}
 			}
-			poperror();
 			break;
 
 		case AOrclose:
@@ -2967,7 +3080,8 @@ Syncout:
 			if(waserror()){
 				epochend(id);
 				qunlock(&fs->mutlk);
-				nexterror();
+				fprint(2, "%s", errmsg());
+				goto Next;
 			}
 			upsert(am->mnt, mb, nm);
 			epochend(id);
@@ -3031,6 +3145,21 @@ Syncout:
 			break;
 		}
 Next:
+		poperror();
+		if(am->m != nil){
+			switch(am->m->type){
+			case Twstat:
+				r.type = Rwstat;
+				break;
+			case Twrite:
+				r.type = Rwrite;
+				r.count = am->m->count;
+				break;
+			default:
+				abort();
+			}
+			respond(am->m, &r);
+		}
 		assert(estacksz() == 0);
 		freeamsg(am);
 	}
@@ -3043,43 +3172,29 @@ snapmsg(char *old, char *new)
 
 	a = emalloc(sizeof(Amsg), 1);
 	a->op = AOsnap;
-	a->fd = -1;
 	strecpy(a->old, a->old+sizeof(a->old), old);
 	if(new == nil)
 		a->delete = 1;
 	else
 		strecpy(a->new, a->new+sizeof(a->new), new);
-	/*
-	 * We're within an epoch, which means we need to guarantee
-	 * forward progress; snapshots are non-critical enough that
-	 * skipping one is the best option.
-	 */
-	if(!chsendnb(fs->admchan, a, 0)){
-		fprint(2, "skipping snapshot %s => %s (file system too busy)\n", a->old, (a->new != nil) ? a->new : "(delete)");
-		free(a);
-	}
+	chsend(fs->admchan, a);
 }
 
 static void
 cronsync(char *name, Cron *c, Tm *tm, vlong now)
 {
-	char *p, *e, buf[128];
+	char *p, *e;
 
-	if(c->div == 0)
+	if(c->div == 0 || c->cnt == 0)
 		return;
 	if(now/c->div == c->last/c->div)
 		return;
 
-	if(c->cnt == 0){
-		p = buf;
-		e = p + sizeof(buf);
-	}else{
-		if(c->lbl[c->i][0] != 0)
-			snapmsg(c->lbl[c->i], nil);
-		p = c->lbl[c->i];
-		e = p + sizeof(c->lbl[c->i]);
-		c->i = (c->i+1)%c->cnt;
-	}
+	if(c->cnt > 0 && c->lbl[c->i][0] != 0)
+		snapmsg(c->lbl[c->i], nil);
+	p = c->lbl[c->i];
+	e = p + sizeof(c->lbl[c->i]);
+	c->i = (c->cnt > 0) ? (c->i+1) % c->cnt : 0;
 	seprint(p, e, "%s@%s.%τ",
 		name, c->tag,
 		tmfmt(tm, Tmfmt));
@@ -3107,7 +3222,6 @@ runtasks(int, void *)
 		}
 		a = emalloc(sizeof(Amsg), 1);
 		a->op = AOsync;
-		a->fd = -1;
 		chsend(fs->admchan, a);
 
 		tmnow(&tm, nil);

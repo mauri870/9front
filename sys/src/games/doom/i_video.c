@@ -82,57 +82,62 @@ void I_UpdateNoBlit(void)
 	// DELETEME?
 }
 
-void pal2xrgb(u32int *pal, u8int *s, u32int *d, int n, int scale);
+void pal2xrgb(u32int *pal, u8int *s, u32int *d, int n);
 
 static int screenconvi;
 static uchar screenconv[2][SCREENWIDTH*SCREENHEIGHT];
+static Warp scalew;
+
+static void
+scalewarpinit(Point p, int scale)
+{
+	double TS[3][3] = {
+		scale, 0, p.x,
+		0, scale, p.y,
+		0, 0, 1,
+	};
+
+	scalew = mkwarp(TS);
+}
 
 static void
 convproc(void *p)
 {
-	static u32int buf[SCREENWIDTH*12];
-	int y, scale, oldscale;
-	Image *rowimg;
+	static u32int buf[SCREENWIDTH*SCREENHEIGHT];
+	static Image *fb;
+	int scale;
 	Rectangle r;
 	uchar *s;
 
-	oldscale = 0;
-	rowimg = nil;
+	if(fb == nil){
+		fb = allocimage(display, Rect(0, 0, SCREENWIDTH, SCREENHEIGHT), XRGB32, 0, DNofill);
+		if(fb == nil)
+			sysfatal("allocimage: %r");
+	}
+
+	scale = Dx(screen->r)/SCREENWIDTH;
+	if(Dy(screen->r)/SCREENHEIGHT < scale)
+		scale = Dy(screen->r)/SCREENHEIGHT;
+	if(scale <= 0)
+		scale = 1;
+	else if(scale > 12)
+		scale = 12;
+
+	r = rectsubpt(rectaddpt(Rect(0, 0, scale*SCREENWIDTH, scale*SCREENHEIGHT), center),
+		Pt(scale*SCREENWIDTH/2, scale*SCREENHEIGHT/2));
+
+	scalewarpinit(subpt(r.min, screen->r.min), scale);
+
 	for(;;){
 		if((s = recvp(p)) == nil)
 			break;
-		scale = Dx(screen->r)/SCREENWIDTH;
-		if(scale <= 0)
-			scale = 1;
-		else if(scale > 12)
-			scale = 12;
 
-		/* where to draw the scaled row */
-		r = rectsubpt(rectaddpt(Rect(0, 0, scale*SCREENWIDTH, scale), center),
-			Pt(scale*SCREENWIDTH/2, scale*SCREENHEIGHT/2));
+		pal2xrgb(cmap, s, buf, SCREENWIDTH*SCREENHEIGHT);
+		loadimage(fb, fb->r, (uchar*)buf, SCREENWIDTH*SCREENHEIGHT*4);
 
-		/* the row image, y-axis gets scaled with repl flag */
-		if(scale != oldscale){
-			if(rowimg != nil)
-				freeimage(rowimg);
-			rowimg = allocimage(display, Rect(0, 0, scale*SCREENWIDTH, 1), XRGB32, scale > 1, DNofill);
-			if(rowimg == nil)
-				sysfatal("allocimage: %r");
-			oldscale = scale;
-		}
-
-		for(y = 0; y < SCREENHEIGHT; y++){
-			pal2xrgb(cmap, s, buf, SCREENWIDTH, scale);
-			s += SCREENWIDTH;
-			loadimage(rowimg, rowimg->r, (uchar*)buf, 4*scale*SCREENWIDTH);
-			draw(screen, r, rowimg, nil, ZP);
-			r.min.y += scale;
-			r.max.y += scale;
-		}
+		affinewarp(screen, r, fb, nil, ZP, &scalew, 0);
 		flushimage(display, 1);
 	}
-	if(rowimg != nil)
-		freeimage(rowimg);
 	chanfree(p);
 	threadexits(nil);
 }

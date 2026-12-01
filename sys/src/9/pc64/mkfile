@@ -142,6 +142,7 @@ usbehci.$O usbehcipc.$O:	usbehci.h
 trap.$O main.$O:		/sys/include/tos.h
 
 ether8169.$O:			../port/ethermii.h
+ether82563.$O:			../port/ethermii.h
 etherdp83820.$O:		../port/ethermii.h
 etheri225.$O:			../port/ethermii.h
 etherigbe.$O:			../port/ethermii.h
@@ -154,7 +155,7 @@ etherrt2860.$O: 		../port/wifi.h
 
 ethervirtio10.$O:		../port/virtio10.h
 
-pcipc.$O:	../port/pci.h io.h
+irq.$O pcipc.$O:	../port/pci.h io.h
 virtio10pc.$O:	../port/virtio10.h
 
 initcode.out:		init9.$O initcode.$O /$objtype/lib/libc.a

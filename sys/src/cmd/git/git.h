@@ -7,8 +7,8 @@
 typedef struct Conn	Conn;
 typedef struct Hash	Hash;
 typedef struct Delta	Delta;
-typedef struct Cinfo	Cinfo;
-typedef struct Tinfo	Tinfo;
+typedef struct Ocommit	Ocommit;
+typedef struct Otree	Otree;
 typedef struct Object	Object;
 typedef struct Objset	Objset;
 typedef struct Pack	Pack;
@@ -134,18 +134,18 @@ struct Object {
 
 	/* Significant win on memory use */
 	union {
-		Cinfo	*commit;
-		Tinfo	*tree;
+		Ocommit	*commit;
+		Otree	*tree;
 	};
 };
 
-struct Tinfo {
+struct Otree {
 	/* Tree */
 	Dirent	*ent;
 	int	nent;
 };
 
-struct Cinfo {
+struct Ocommit {
 	/* Commit */
 	Hash	*parent;
 	int	nparent;
@@ -261,6 +261,7 @@ extern vlong	cachemax;
 extern Hash	Zhash;
 extern int	chattygit;
 extern int	interactive;
+extern int	gitdirmode;
 
 #pragma varargck type "H" Hash
 #pragma varargck type "T" int
@@ -271,7 +272,7 @@ int Tfmt(Fmt*);
 int Ofmt(Fmt*);
 int Qfmt(Fmt*);
 
-void gitinit(void);
+void gitinit(char*, int, int*);
 
 /* object io */
 int	resolverefs(Hash **, char *);
@@ -318,7 +319,6 @@ int	hparse(Hash *, char *);
 int	hassuffix(char *, char *);
 int	swapsuffix(char *, int, char *, char *, char *);
 char	*strip(char *);
-int	findrepo(char *, int, int*);
 int	showprogress(int, int);
 u64int	murmurhash2(void*, usize);
 Qid	parseqid(char*);

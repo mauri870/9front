@@ -24,7 +24,6 @@ dev
 
 	draw		screen vga vgax vgasoft
 	mouse		mouse
-	kbd
 	vga		pci
 
 	sd
@@ -37,6 +36,7 @@ dev
 #	i82365		cis
 	uart
 	usb
+	kbd
 	
 	segment
 	vmx
@@ -56,7 +56,7 @@ link
 # should be obsoleted by igbe
 #	ether82543gc	pci
 #	ether82557	pci
-	ether82563	pci
+	ether82563	pci ethermii
 	ether82598	pci
 	etherx550	pci
 #	ether83815	pci
@@ -160,7 +160,6 @@ ip
 	igmp
 	gre
 	ipmux
-	esp
 	il
 
 port

@@ -112,16 +112,15 @@ packdval(char *p, int sz, Xdir *d)
 void
 kv2dir(Kvp *kv, Xdir *d)
 {
-	char *k, *ek, *v, *ev;
+	char *v;
 
 	memset(d, 0, sizeof(Xdir));
-	k = kv->k + 9;
-	ek = kv->k + kv->nk;
-	assert(k <= ek);
-	k = unpackstr(k, ek, &d->name);
+	if(kv->nk < 9 || kv->nv != Xdirsz)
+		broke(Efs);
+
+	unpackstr(kv->k + 9, kv->k + kv->nk, &d->name);
 
 	v = kv->v;
-	ev = v + kv->nv;
 	d->flag 	= UNPACK64(v);	v += 8;
 	d->qid.path	= UNPACK64(v);	v += 8;
 	d->qid.vers	= UNPACK32(v);	v += 4;
@@ -133,11 +132,7 @@ kv2dir(Kvp *kv, Xdir *d)
 	d->uid		= UNPACK32(v);	v += 4;
 	d->gid		= UNPACK32(v);	v += 4;
 	d->muid		= UNPACK32(v);	v += 4;
-	assert(v <= ev);
-	if(k != ek)
-		broke(Efs);
-	if(v != ev)
-		broke(Efs);
+	assert(v - kv->v == Xdirsz);
 }
 
 int
@@ -282,6 +277,7 @@ retag2kv(vlong gen, vlong link, int dlbl, int dref, Kvp *kv, char *buf, int nbuf
 {
 	char *p;
 
+	assert(gen != -1);
 	assert(nbuf >= 8+1+1);
 	kv->k = buf;
 	if((p = packsnap(buf, nbuf, gen)) == nil)
@@ -497,7 +493,7 @@ unpacksb(Gefs *fi, char *p0, int sz)
 	fi->snapdl.gen = -1;			p += 0;
 	fi->snapdl.tl.addr = UNPACK64(p);	p += 8;
 	fi->snapdl.tl.hash = UNPACK64(p);	p += 8;
-	fi->snapdl.hd.gen = -1;			p += 0;
+	fi->snapdl.tl.gen = -1;			p += 0;
 	fi->snapdl.gen = -1;			p += 0;
 	fi->flag = UNPACK64(p);			p += 8;
 	fi->nextqid = UNPACK64(p);		p += 8;
@@ -516,4 +512,20 @@ unpacksb(Gefs *fi, char *p0, int sz)
 		error("corrupt superblock: %llx != %llx", dh, xh);
 	assert(fi->narena < 256);	/* should be more than anyone needs */
 	return p;
+}
+
+void
+fillxdir(Xdir *d, vlong qid, char *name, int type, int mode, vlong len)
+{
+	memset(d, 0, sizeof(Xdir));
+	d->flag = 0;
+	d->qid = (Qid){qid, 0, type};
+	d->mode = mode;
+	d->atime = 0;
+	d->mtime = 0;
+	d->length = len;
+	d->name = name;
+	d->uid = -1;
+	d->gid = -1;
+	d->muid = 0;
 }

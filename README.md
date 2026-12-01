@@ -1,6 +1,6 @@
 # 9front
 
-This repository contains the 9front source tree (release 11879) with a
+This repository contains the 9front source tree (release 11952) with a
 diskless QEMU setup.
 
 The VM boots over PXE and mounts this repository as its root file system

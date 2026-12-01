@@ -142,6 +142,7 @@ showval(Fmt *fmt, Kvp *v, int op, int flg)
 		switch(op){
 		case Orelink:
 		case Oreprev:
+		case Oincref:
 			n = fmtprint(fmt, "gen: %lld, dlbl: %d, dref: %d",
 				UNPACK64(v->v), v->v[8], v->v[9]);
 			break;
@@ -150,8 +151,8 @@ showval(Fmt *fmt, Kvp *v, int op, int flg)
 			if(unpacktree(&t, v->v, v->nv) == nil)
 				n = fmtprint(fmt, "corrupt tree");
 			else
-				n = fmtprint(fmt, "<tree %B [pred=%lld, succ=%lld, nref=%d, nlbl=%d]>",
-					t.bp, t.pred, t.succ, t.nref, t.nlbl);
+				n = fmtprint(fmt, "<tree %B [pred=%lld, succ=%lld, base=%lld, nref=%d, nlbl=%d]>",
+					t.bp, t.pred, t.succ, t.base, t.nref, t.nlbl);
 			break;
 		default:
 			n = fmtprint(fmt, "?? unknown op %d", op);
@@ -173,7 +174,7 @@ showval(Fmt *fmt, Kvp *v, int op, int flg)
 		n = fmtprint(fmt, "%.*s", v->nv, v->v);
 		break;
 	default:
-		n = fmtprint(fmt, "??? %.*H", v->nk, v->k);
+		n = fmtprint(fmt, "??? %.*H", v->nv, v->v);
 		break;
 	}
 	return n;
@@ -200,6 +201,7 @@ Mconv(Fmt *fmt)
 	[Owstat]	"Owstat",
 	[Orelink]	"Orelink",
 	[Oreprev]	"Oreprev",
+	[Oincref]	"Oincref",
 	};
 	Msg *m;
 	int f, n;
