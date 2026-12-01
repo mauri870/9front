@@ -29,10 +29,11 @@ tftp='tftp=..'
 bootfile='bootfile=/386/9bootpxe'
 
 kvmflag=
-test -w /dev/kvm && kvmflag=-enable-kvm
+cpuflag='-cpu max'
+test -w /dev/kvm && kvmflag=-enable-kvm && cpuflag='-cpu host'
 
-$qemubin $kvmflag -m 8G -cpu host -smp 16 -serial stdio \
-	-display sdl -boot n \
+$qemubin $kvmflag $cpuflag -m ${QEMU_MEM:-8G} -smp ${QEMU_SMP:-16} -serial stdio \
+	-display ${QEMU_DISPLAY:-sdl} -boot n \
 	-device VGA,vgamem_mb=64 \
 	-device virtio-net-pci,netdev=net0,$mac \
 	-netdev "user,id=net0,$u9fs,$tftp,$bootfile" \
